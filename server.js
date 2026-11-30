@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT,email TEX
 CREATE TABLE IF NOT EXISTS courses (id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,description TEXT,price INTEGER NOT NULL,type TEXT NOT NULL,telegram_link TEXT,created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS videos (id INTEGER PRIMARY KEY AUTOINCREMENT,course_id INTEGER NOT NULL,title TEXT NOT NULL,filename TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS enrollments (id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,course_id INTEGER NOT NULL,status TEXT DEFAULT 'pending',created_at DATETIME DEFAULT CURRENT_TIMESTAMP,UNIQUE(user_id,course_id));
+CREATE TABLE IF NOT EXISTS subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL UNIQUE,type TEXT NOT NULL,created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS free_lessons (id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,type TEXT NOT NULL,content TEXT,created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS books (id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,filename TEXT NOT NULL,created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS youtube_links (id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,url TEXT NOT NULL,created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
@@ -44,7 +45,7 @@ app.use(express.urlencoded({ extended: true }));
 app.use(session({
   secret: process.env.SESSION_SECRET || 'dev',
   resave: false, saveUninitialized: false,
-  cookie: { httpOnly: true, maxAge: 7 * 24 * 3600 * 1000 }
+  cookie: { httpOnly: true, maxAge: 7 * 24 * 3600 * 1000, sameSite: 'none', secure: true }
 }));
 
 function authRequired(req, res, next) {
@@ -86,17 +87,20 @@ app.post('/api/logout', (req, res) => req.session.destroy(() => res.json({ ok: t
 app.get('/api/me', (req, res) => {
   if (!req.session.userId) return res.json({ loggedIn: false });
   const u = db.prepare('SELECT id,email,is_admin FROM users WHERE id=?').get(req.session.userId);
-  res.json({ loggedIn: true, user: u, isAdmin: !!u.is_admin });
+  const sub = db.prepare('SELECT type FROM subscriptions WHERE user_id=?').get(req.session.userId);
+  res.json({ loggedIn: true, user: u, isAdmin: !!u.is_admin, subType: sub ? sub.type : null });
 });
 
 app.get('/api/courses', (req, res) => {
   const courses = db.prepare('SELECT id,title,description,price,type FROM courses').all();
   let enrolled = [];
+  let subType = null;
   if (req.session.userId) {
-    enrolled = db.prepare("SELECT course_id FROM enrollments WHERE user_id=? AND status='paid'")
-      .all(req.session.userId).map(x => x.course_id);
+    enrolled = db.prepare("SELECT course_id FROM enrollments WHERE user_id=? AND status='paid'").all(req.session.userId).map(x => x.course_id);
+    const sub = db.prepare('SELECT type FROM subscriptions WHERE user_id=?').get(req.session.userId);
+    if (sub) subType = sub.type;
   }
-  res.json({ courses, enrolled, telegramId: TELEGRAM_ID });
+  res.json({ courses, enrolled, telegramId: TELEGRAM_ID, subType });
 });
 app.post('/api/courses', adminRequired, (req, res) => {
   const { title, description, price, type, telegram_link } = req.body;
@@ -124,7 +128,14 @@ app.post('/api/enroll/:courseId', authRequired, (req, res) => {
   });
 });
 app.get('/api/admin/enrollments', adminRequired, (req, res) => {
-  const rows = db.prepare("SELECT e.id, e.status, u.email, c.title as course, u.id as user_id, c.id as course_id FROM enrollments e JOIN users u ON u.id=e.user_id JOIN courses c ON c.id=e.course_id ORDER BY e.id DESC").all();
+  const rows = db.prepare(`
+    SELECT e.id, e.status, u.email, c.title as course, u.id as user_id, c.id as course_id, s.type as sub_type
+    FROM enrollments e 
+    JOIN users u ON u.id=e.user_id 
+    JOIN courses c ON c.id=e.course_id 
+    LEFT JOIN subscriptions s ON s.user_id = u.id
+    ORDER BY e.id DESC
+  `).all();
   res.json(rows);
 });
 app.post('/api/admin/enroll/:userId/:courseId/:action', adminRequired, (req, res) => {
@@ -136,12 +147,25 @@ app.post('/api/admin/enroll/:userId/:courseId/:action', adminRequired, (req, res
   res.json({ ok: true });
 });
 
+app.post('/api/admin/set-sub/:userId/:type', adminRequired, (req, res) => {
+  const { userId, type } = req.params;
+  if (type === 'none') {
+    db.prepare('DELETE FROM subscriptions WHERE user_id=?').run(userId);
+  } else {
+    const ex = db.prepare('SELECT id FROM subscriptions WHERE user_id=?').get(userId);
+    if (ex) db.prepare('UPDATE subscriptions SET type=? WHERE user_id=?').run(type, userId);
+    else db.prepare('INSERT INTO subscriptions (user_id,type) VALUES (?,?)').run(userId, type);
+  }
+  res.json({ ok: true });
+});
+
 app.get('/api/courses/:id/videos', authRequired, (req, res) => {
   const cid = +req.params.id;
   const isAdmin = db.prepare('SELECT is_admin FROM users WHERE id=?').get(req.session.userId).is_admin;
   if (!isAdmin) {
     const enr = db.prepare("SELECT id FROM enrollments WHERE user_id=? AND course_id=? AND status='paid'").get(req.session.userId, cid);
-    if (!enr) return res.status(403).json({ error: 'ابتدا باید شهریه پرداخت و تایید شود' });
+    const sub = db.prepare("SELECT type FROM subscriptions WHERE user_id=?").get(req.session.userId);
+    if (!enr && !sub) return res.status(403).json({ error: 'ابتدا باید شهریه پرداخت و تایید شود' });
   }
   const videos = db.prepare('SELECT id,title FROM videos WHERE course_id=?').all(cid);
   res.json({ videos });
@@ -167,7 +191,8 @@ app.get('/api/videos/:id/stream', authRequired, (req, res) => {
   const isAdmin = db.prepare('SELECT is_admin FROM users WHERE id=?').get(req.session.userId).is_admin;
   if (!isAdmin) {
     const enr = db.prepare("SELECT id FROM enrollments WHERE user_id=? AND course_id=? AND status='paid'").get(req.session.userId, v.course_id);
-    if (!enr) return res.status(403).end();
+    const sub = db.prepare("SELECT type FROM subscriptions WHERE user_id=?").get(req.session.userId);
+    if (!enr && !sub) return res.status(403).end();
   }
   const fp = path.join(UPLOAD_DIR, v.filename);
   if (!fs.existsSync(fp)) return res.status(404).end();
@@ -291,6 +316,9 @@ nav a:hover { color: var(--primary-light); }
 .card p { color: var(--text-muted); font-size: 15px; margin-bottom: 20px; line-height: 1.6; }
 .card .price { color: #fff; font-weight: bold; font-size: 20px; background: linear-gradient(45deg, #ec4899, #8b5cf6); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
 .card .actions { margin-top: 24px; display: flex; gap: 12px; flex-wrap: wrap; }
+.badge { display: inline-block; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: bold; margin-bottom: 12px; }
+.badge.vip { background: gold; color: black; }
+.badge.premium { background: var(--primary); color: white; }
 .comments { display: flex; flex-direction: column; gap: 20px; margin-bottom: 40px; }
 .comments .item { background: var(--glass-bg); border: 1px solid var(--glass-border); border-radius: var(--radius); padding: 24px; backdrop-filter: blur(10px); }
 .comments .item .name { font-weight: bold; color: var(--primary-light); margin-bottom: 8px; }
@@ -345,6 +373,7 @@ app.get('/', (req, res) => {
       <div class="auth">
         <button id="loginBtn" class="btn outline">ورود</button>
         <div id="userBox" class="hidden">
+          <span id="userBadge"></span>
           <span id="userEmail" style="font-size:13px; margin-left:10px;"></span>
           <button id="logoutBtn" class="btn outline">خروج</button>
           <a id="adminLink" class="btn primary hidden" href="/admin">پنل مدیریت</a>
@@ -509,9 +538,20 @@ app.get('/', (req, res) => {
     const $ = s => document.querySelector(s);
     const modal = $('#loginModal'), authMsg = $('#authMsg');
     let TELEGRAM_ID = '@YourTelegramID';
+    
     async function refreshMe() {
       const r = await fetch('/api/me').then(x => x.json());
-      if (r.loggedIn) { $('#loginBtn').classList.add('hidden'); $('#userBox').classList.remove('hidden'); $('#userEmail').textContent = r.user.email; if (r.isAdmin) $('#adminLink').classList.remove('hidden'); }
+      if (r.loggedIn) { 
+        $('#loginBtn').classList.add('hidden'); 
+        $('#userBox').classList.remove('hidden'); 
+        $('#userEmail').textContent = r.user.email; 
+        
+        if (r.subType === 'vip') $('#userBadge').innerHTML = '<span class="badge vip">VIP</span>';
+        else if (r.subType === 'premium') $('#userBadge').innerHTML = '<span class="badge premium">Premium</span>';
+        else $('#userBadge').innerHTML = '';
+
+        if (r.isAdmin) $('#adminLink').classList.remove('hidden'); 
+      }
       else { $('#loginBtn').classList.remove('hidden'); $('#userBox').classList.add('hidden'); }
       return r;
     }
@@ -533,16 +573,22 @@ app.get('/', (req, res) => {
       if (r.ok) { modal.classList.add('hidden'); refreshMe(); loadCourses(); } else authMsg.textContent = r.error;
     };
     $('#logoutBtn').onclick = async () => { await fetch('/api/logout', { method: 'POST' }); refreshMe(); loadCourses(); };
+    
     async function loadCourses() {
       const r = await fetch('/api/courses').then(x => x.json()); TELEGRAM_ID = r.telegramId || TELEGRAM_ID;
       const box = $('#courseList'); box.innerHTML = '';
       if (!r.courses.length) { box.innerHTML = '<p style="color:var(--text-muted); grid-column: 1/-1; text-align:center;">هنوز دوره‌ای اضافه نشده</p>'; return; }
       r.courses.forEach(c => {
-        const enrolled = r.enrolled.includes(c.id); const div = document.createElement('div'); div.className = 'card';
+        const enrolled = r.enrolled.includes(c.id) || r.subType === 'vip' || r.subType === 'premium'; 
+        const div = document.createElement('div'); div.className = 'card';
         div.innerHTML = \`<h3>\${c.title}</h3><p>\${c.description || ''}</p><div class="price">\${c.price.toLocaleString('fa-IR')} تومان</div><div class="actions"></div>\`;
         const actions = div.querySelector('.actions');
-        if (enrolled) { const a = document.createElement('a'); a.href = '/course?id=' + c.id; a.className = 'btn primary'; a.textContent = 'مشاهده دوره'; actions.appendChild(a); }
-        else { const b = document.createElement('button'); b.className = 'btn primary'; b.textContent = 'ثبت‌نام / پرداخت'; b.onclick = () => enroll(c.id); actions.appendChild(b); }
+        if (enrolled) { 
+          const a = document.createElement('a'); a.href = '/course?id=' + c.id; a.className = 'btn primary'; a.textContent = 'مشاهده دوره'; actions.appendChild(a); 
+        }
+        else { 
+          const b = document.createElement('button'); b.className = 'btn primary'; b.textContent = 'ثبت‌نام / پرداخت'; b.onclick = () => enroll(c.id); actions.appendChild(b); 
+        }
         box.appendChild(div);
       });
     }
@@ -624,7 +670,7 @@ app.get('/admin', (req, res) => {
 '<section class="section"><div class="container"><h2>پنل مدیریت</h2>' +
 '<div id="notAdmin" class="hidden" style="text-align:center;padding:40px"><p style="color:#ef4444">شما ادمین نیستید.</p><a href="/" class="btn primary" style="margin-top:20px">بازگشت</a></div>' +
 '<div id="panel" class="hidden">' +
-'<div class="tabs" style="margin-bottom:30px; background:var(--glass-bg); padding:10px; border-radius:12px;"><button data-tab="courses" class="active">دوره‌ها</button><button data-tab="videos">ویدئوها</button><button data-tab="enroll">ثبت‌نام‌ها</button><button data-tab="lessons">درس‌ها</button><button data-tab="books">کتاب‌ها</button><button data-tab="yt">یوتیوب</button><button data-tab="comments">نظرات</button></div>' +
+'<div class="tabs" style="margin-bottom:30px; background:var(--glass-bg); padding:10px; border-radius:12px;"><button data-tab="courses" class="active">دوره‌ها</button><button data-tab="videos">ویدئوها</button><button data-tab="enroll">ثبت‌نام‌ها و اشتراک</button><button data-tab="lessons">درس‌ها</button><button data-tab="books">کتاب‌ها</button><button data-tab="yt">یوتیوب</button><button data-tab="comments">نظرات</button></div>' +
 '<div data-panel="courses"><div class="card"><h3>افزودن دوره جدید</h3><form id="courseForm" class="form" style="margin:0; padding:0; border:none; background:none;">' +
 '<input name="title" placeholder="عنوان دوره" required><input name="description" placeholder="توضیح کوتاه"><input name="price" type="number" placeholder="قیمت تومان" required>' +
 '<select name="type"><option value="video">دوره ویدئویی</option><option value="telegram">دوره تلگرامی</option></select>' +
@@ -632,7 +678,7 @@ app.get('/admin', (req, res) => {
 '<div data-panel="videos" class="hidden"><div class="card"><h3>آپلود ویدئو</h3><form id="videoForm" class="form" style="margin:0; padding:0; border:none; background:none;">' +
 '<select name="course_id" id="videoCourseSel" required></select><input name="title" placeholder="عنوان ویدئو" required><input name="video" type="file" accept="video/*" required style="padding:10px;">' +
 '<button class="btn primary" type="submit">آپلود</button></form><p id="videoMsg" class="msg"></p></div><div id="videoListAdmin" style="margin-top:30px"></div></div>' +
-'<div data-panel="enroll" class="hidden"><h3 style="margin-bottom:20px">ثبت‌نام‌ها</h3><div id="enrollList"></div></div>' +
+'<div data-panel="enroll" class="hidden"><h3 style="margin-bottom:20px">مدیریت ثبت‌نام‌ها و اشتراک‌ها</h3><div id="enrollList"></div></div>' +
 '<div data-panel="lessons" class="hidden"><div class="card"><h3>افزودن درس رایگان</h3><form id="lessonForm" class="form" style="margin:0; padding:0; border:none; background:none;">' +
 '<input name="title" placeholder="عنوان" required><select name="type"><option value="text">متن</option><option value="video">ویدئو لینک</option></select>' +
 '<textarea name="content" rows="4" placeholder="متن یا لینک ویدئو" required></textarea><button class="btn primary" type="submit">افزودن</button></form></div><div id="lessonAdminList" style="margin-top:30px"></div></div>' +
@@ -651,7 +697,13 @@ const ADMIN_JS = "const $=s=>document.querySelector(s);" +
 "function loadAll(){loadCourses();loadVideoCourses();loadEnroll();loadLessons();loadBooks();loadYt();loadComments();}" +
 "async function loadCourses(){const r=await fetch('/api/courses').then(x=>x.json());const box=$('#courseAdminList');box.innerHTML='<table style=\"width:100%; border-collapse:collapse;\"><tr style=\"border-bottom:1px solid var(--glass-border);\"><th style=\"padding:12px; text-align:right;\">عنوان</th><th style=\"padding:12px; text-align:right;\">قیمت</th><th style=\"padding:12px; text-align:right;\">نوع</th><th style=\"padding:12px; text-align:right;\">عملیات</th></tr>'+r.courses.map(c=>'<tr style=\"border-bottom:1px solid rgba(255,255,255,0.05);\"><td style=\"padding:12px;\">'+c.title+'</td><td style=\"padding:12px;\">'+c.price+'</td><td style=\"padding:12px;\">'+(c.type==='video'?'ویدئویی':'تلگرامی')+'</td><td style=\"padding:12px;\"><button class=\"btn danger\" style=\"padding:6px 12px; font-size:12px;\" onclick=\"delCourse('+c.id+')\">حذف</button></td></tr>').join('')+'</table>';}" +
 "async function loadVideoCourses(){const r=await fetch('/api/courses').then(x=>x.json());const sel=$('#videoCourseSel');sel.innerHTML=r.courses.map(c=>'<option value=\"'+c.id+'\">'+c.title+'</option>').join('');const box=$('#videoListAdmin');box.innerHTML='';for(const c of r.courses){const vs=await fetch('/api/courses/'+c.id+'/videos').then(x=>x.json()).catch(()=>({videos:[]}));if(vs.videos&&vs.videos.length){const t=document.createElement('div');t.className='card';t.style.marginTop='16px';t.innerHTML='<h4 style=\"margin-bottom:12px;color:var(--primary-light);\">'+c.title+'</h4><ul style=\"list-style:none;\">'+vs.videos.map(v=>'<li style=\"display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid rgba(255,255,255,0.05);\">'+v.title+' <button class=\"btn danger\" style=\"padding:4px 10px; font-size:12px;\" onclick=\"delVideo('+v.id+')\">حذف</button></li>').join('')+'</ul>';box.appendChild(t);}}}" +
-"async function loadEnroll(){const r=await fetch('/api/admin/enrollments').then(x=>x.json());const box=$('#enrollList');if(!r.length){box.innerHTML='<p style=\"color:var(--text-muted);\">هنوز درخواستی نیست</p>';return;}box.innerHTML='<table style=\"width:100%; border-collapse:collapse;\"><tr style=\"border-bottom:1px solid var(--glass-border);\"><th style=\"padding:12px; text-align:right;\">ایمیل</th><th style=\"padding:12px; text-align:right;\">دوره</th><th style=\"padding:12px; text-align:right;\">وضعیت</th><th style=\"padding:12px; text-align:right;\">عملیات</th></tr>'+r.map(e=>'<tr style=\"border-bottom:1px solid rgba(255,255,255,0.05);\"><td style=\"padding:12px;\">'+e.email+'</td><td style=\"padding:12px;\">'+e.course+'</td><td style=\"padding:12px;\"><span style=\"padding:4px 10px; border-radius:20px; font-size:12px; background:'+(e.status==='paid'?'rgba(34,197,94,0.2)':e.status==='rejected'?'rgba(239,68,68,0.2)':'rgba(234,179,8,0.2)')+'; color:'+(e.status==='paid'?'#22c55e':e.status==='rejected'?'#ef4444':'#eab308')+';\">'+e.status+'</span></td><td style=\"padding:12px;\"><button class=\"btn primary\" style=\"padding:6px 12px; font-size:12px;\" onclick=\"enrollAction('+e.user_id+','+e.course_id+',\\'approve\\')\">تایید</button> <button class=\"btn danger\" style=\"padding:6px 12px; font-size:12px;\" onclick=\"enrollAction('+e.user_id+','+e.course_id+',\\'reject\\')\">رد</button></td></tr>').join('')+'</table>';}" +
+"async function loadEnroll(){const r=await fetch('/api/admin/enrollments').then(x=>x.json());const box=$('#enrollList');if(!r.length){box.innerHTML='<p style=\"color:var(--text-muted);\">هنوز درخواستی نیست</p>';return;}box.innerHTML='<table style=\"width:100%; border-collapse:collapse;\"><tr style=\"border-bottom:1px solid var(--glass-border);\"><th style=\"padding:12px; text-align:right;\">ایمیل</th><th style=\"padding:12px; text-align:right;\">دوره</th><th style=\"padding:12px; text-align:right;\">وضعیت</th><th style=\"padding:12px; text-align:right;\">اشتراک</th><th style=\"padding:12px; text-align:right;\">عملیات</th></tr>'+r.map(e=>'<tr style=\"border-bottom:1px solid rgba(255,255,255,0.05);\"><td style=\"padding:12px;\">'+e.email+'</td><td style=\"padding:12px;\">'+e.course+'</td><td style=\"padding:12px;\"><span style=\"padding:4px 10px; border-radius:20px; font-size:12px; background:'+(e.status==='paid'?'rgba(34,197,94,0.2)':e.status==='rejected'?'rgba(239,68,68,0.2)':'rgba(234,179,8,0.2)')+'; color:'+(e.status==='paid'?'#22c55e':e.status==='rejected'?'#ef4444':'#eab308')+';\">'+e.status+'</span></td><td style=\"padding:12px;\"><span class=\"badge '+(e.sub_type||'')+'\">'+(e.sub_type? e.sub_type.toUpperCase() : 'عادی')+'</span></td><td style=\"padding:12px;\">" +
+"<button class=\"btn primary\" style=\"padding:4px 8px; font-size:12px;\" onclick=\"enrollAction('+e.user_id+','+e.course_id+',\\'approve\\')\">تایید دوره</button> " +
+"<button class=\"btn danger\" style=\"padding:4px 8px; font-size:12px;\" onclick=\"enrollAction('+e.user_id+','+e.course_id+',\\'reject\\')\">رد دوره</button> <br><br>" +
+"<button class=\"btn primary\" style=\"padding:4px 8px; font-size:12px; background:var(--primary);\" onclick=\"setSub('+e.user_id+',\\'premium\\')\">Premium</button> " +
+"<button class=\"btn primary\" style=\"padding:4px 8px; font-size:12px; background:gold; color:black;\" onclick=\"setSub('+e.user_id+',\\'vip\\')\">VIP</button> " +
+"<button class=\"btn outline\" style=\"padding:4px 8px; font-size:12px;\" onclick=\"setSub('+e.user_id+',\\'none\\')\">حذف اشتراک</button>" +
+"</td></tr>').join('')+'</table>';}" +
 "async function loadLessons(){const r=await fetch('/api/lessons').then(x=>x.json());const box=$('#lessonAdminList');box.innerHTML='<table style=\"width:100%; border-collapse:collapse;\"><tr style=\"border-bottom:1px solid var(--glass-border);\"><th style=\"padding:12px; text-align:right;\">عنوان</th><th style=\"padding:12px; text-align:right;\">نوع</th><th style=\"padding:12px; text-align:right;\">عملیات</th></tr>'+r.map(l=>'<tr style=\"border-bottom:1px solid rgba(255,255,255,0.05);\"><td style=\"padding:12px;\">'+l.title+'</td><td style=\"padding:12px;\">'+(l.type==='text'?'متن':'ویدئو')+'</td><td style=\"padding:12px;\"><button class=\"btn danger\" style=\"padding:6px 12px; font-size:12px;\" onclick=\"delLesson('+l.id+')\">حذف</button></td></tr>').join('')+'</table>';}" +
 "async function loadBooks(){const r=await fetch('/api/books').then(x=>x.json());const box=$('#bookAdminList');box.innerHTML='<table style=\"width:100%; border-collapse:collapse;\"><tr style=\"border-bottom:1px solid var(--glass-border);\"><th style=\"padding:12px; text-align:right;\">عنوان</th><th style=\"padding:12px; text-align:right;\">عملیات</th></tr>'+r.map(b=>'<tr style=\"border-bottom:1px solid rgba(255,255,255,0.05);\"><td style=\"padding:12px;\">'+b.title+'</td><td style=\"padding:12px;\"><a class=\"btn outline\" style=\"padding:6px 12px; font-size:12px;\" href=\"/api/books/'+b.id+'/download\">دانلود</a> <button class=\"btn danger\" style=\"padding:6px 12px; font-size:12px;\" onclick=\"delBook('+b.id+')\">حذف</button></td></tr>').join('')+'</table>';}" +
 "async function loadYt(){const r=await fetch('/api/youtube').then(x=>x.json());const box=$('#ytAdminList');box.innerHTML='<table style=\"width:100%; border-collapse:collapse;\"><tr style=\"border-bottom:1px solid var(--glass-border);\"><th style=\"padding:12px; text-align:right;\">عنوان</th><th style=\"padding:12px; text-align:right;\">لینک</th><th style=\"padding:12px; text-align:right;\">عملیات</th></tr>'+r.map(y=>'<tr style=\"border-bottom:1px solid rgba(255,255,255,0.05);\"><td style=\"padding:12px;\">'+y.title+'</td><td style=\"padding:12px;\"><a href=\"'+y.url+'\" target=\"_blank\" style=\"color:var(--primary-light);\">بازکردن</a></td><td style=\"padding:12px;\"><button class=\"btn danger\" style=\"padding:6px 12px; font-size:12px;\" onclick=\"delYt('+y.id+')\">حذف</button></td></tr>').join('')+'</table>';}" +
@@ -667,6 +719,7 @@ const ADMIN_JS = "const $=s=>document.querySelector(s);" +
 "window.delBook=async id=>{if(!confirm('حذف شود؟'))return;await fetch('/api/books/'+id,{method:'DELETE'});loadBooks();};" +
 "window.delYt=async id=>{if(!confirm('حذف شود؟'))return;await fetch('/api/youtube/'+id,{method:'DELETE'});loadYt();};" +
 "window.enrollAction=async(uid,cid,action)=>{await fetch('/api/admin/enroll/'+uid+'/'+cid+'/'+action,{method:'POST'});loadEnroll();};" +
+"window.setSub=async(uid,type)=>{if(!confirm('آیا از تغییر اشتراک این کاربر مطمئن هستید؟'))return;await fetch('/api/admin/set-sub/'+uid+'/'+type,{method:'POST'});loadEnroll();};" +
 "window.approveComment=async id=>{await fetch('/api/admin/comments/'+id+'/approve',{method:'POST'});loadComments();};" +
 "window.delComment=async id=>{if(!confirm('حذف شود؟'))return;await fetch('/api/admin/comments/'+id,{method:'DELETE'});loadComments();};" +
 "init();";
